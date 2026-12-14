@@ -97,6 +97,10 @@ describe('Vehicle Refueling Flow', () => {
         vin: 'WBA12345678901234',
         driveTrain: DriveTrainType.COMBUSTION,
         lastUpdatedAt: new Date(),
+        carLock: 'UNKNOWN',
+        chargingFlap: 'UNKNOWN',
+        chargingCable: 'UNKNOWN',
+        climateActivity: 'UNKNOWN',
         combustion: { fuelLevelLiters },
       });
 
