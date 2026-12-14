@@ -7,6 +7,8 @@
  * - Auth recovery with exponential backoff (30s, 60s, 120s, 240s, 480s, then 900s)
  * - Proactive credential renewal shortly before the token expires
  * - Owner disconnect() stops renewal, retries and in-flight recovery
+ * - Deadline on the OAuth token request that precedes every (re)connect
+ * - Deadline on the broker's acknowledgement of a subscription, and cancelling it on teardown
  *
  * All timing uses jest fake timers; every mqtt.connect() call returns a fresh mock client so
  * that stale-client behaviour is observable.
@@ -17,6 +19,12 @@ import type { ConnectionState } from '../../../lib/streaming/IMqttClient';
 import { IAuthProvider } from '../../../lib/auth/IAuthProvider';
 import { ILogger } from '../../../lib/types/ILogger';
 import { AuthToken } from '../../../lib/models/AuthToken';
+import { TimeoutError } from '../../../lib/types/errors';
+import {
+  DEFAULT_CONNECT_TIMEOUT,
+  SUBSCRIBE_TIMEOUT_MS,
+  TOKEN_ACQUISITION_TIMEOUT_MS,
+} from '../../../lib/streaming/constants';
 import * as mqtt from 'mqtt';
 import { EventEmitter } from 'events';
 
@@ -46,6 +54,8 @@ describe('MqttStreamClient recovery', () => {
   let created: MockMqttClient[];
   let behaviours: ConnectBehaviour[];
   let failNextSubscribes: number;
+  let silentSubscribes: number;
+  let lateAcknowledgements: ((error: Error | null) => void)[];
   let tokenCounter: number;
 
   const nowSeconds = () => Math.floor(Date.now() / 1000);
@@ -71,7 +81,11 @@ describe('MqttStreamClient recovery', () => {
         if (callback) callback();
       }),
       subscribe: jest.fn((_topic: string, _opts: unknown, callback?: (e: Error | null) => void) => {
-        if (failNextSubscribes > 0) {
+        if (silentSubscribes > 0) {
+          // The broker accepted the connection but never sends SUBACK
+          silentSubscribes -= 1;
+          if (callback) lateAcknowledgements.push(callback);
+        } else if (failNextSubscribes > 0) {
           failNextSubscribes -= 1;
           if (callback) callback(new Error('SUBACK failure'));
         } else if (callback) {
@@ -116,6 +130,39 @@ describe('MqttStreamClient recovery', () => {
     await client.subscribe('TEST_VIN_123');
   };
 
+  /** Record how a promise settles, so a test can assert on it without hanging when it does not */
+  const observe = <T>(promise: Promise<T>) => {
+    const outcome: { state: 'pending' | 'fulfilled' | 'rejected'; error?: unknown } = {
+      state: 'pending',
+    };
+    promise.then(
+      () => {
+        outcome.state = 'fulfilled';
+      },
+      (error: unknown) => {
+        outcome.state = 'rejected';
+        outcome.error = error;
+      }
+    );
+    return outcome;
+  };
+
+  /**
+   * Make the next getToken() call a request that never settles by itself but rejects when the
+   * signal it was given is aborted, like a cancelled fetch. Returns what the auth mock observed.
+   */
+  const stallNextTokenRequest = () => {
+    const seen: { signal?: AbortSignal } = {};
+    mockAuthProvider.getToken.mockImplementationOnce(
+      (options?: { signal?: AbortSignal }) =>
+        new Promise<AuthToken>((_resolve, reject) => {
+          seen.signal = options?.signal;
+          options?.signal?.addEventListener('abort', () => reject(options.signal?.reason as Error));
+        })
+    );
+    return seen;
+  };
+
   beforeEach(() => {
     jest.clearAllMocks();
     jest.useFakeTimers();
@@ -124,6 +171,8 @@ describe('MqttStreamClient recovery', () => {
     created = [];
     behaviours = [];
     failNextSubscribes = 0;
+    silentSubscribes = 0;
+    lateAcknowledgements = [];
     tokenCounter = 0;
 
     mockLogger = {
@@ -985,6 +1034,383 @@ describe('MqttStreamClient recovery', () => {
       await advance(60 * 1000); // pending retry must not create a third client
       expect(connectCalls()).toBe(2);
       expect(client.getConnectionState()).toBe('connected');
+    });
+  });
+
+  describe('token acquisition deadline', () => {
+    it('should_scheduleRetry_when_tokenRequestNeverSettlesDuringRenewal', async () => {
+      await connectAndSubscribe();
+      const errorHandler = jest.fn();
+      client.onError(errorHandler);
+      const ownerDisconnect = jest.spyOn(client, 'disconnect');
+      const request = stallNextTokenRequest();
+
+      await advance((3600 - 45) * 1000); // renewal fires, the token request hangs
+      expect(request.signal).toBeDefined();
+      expect(request.signal?.aborted).toBe(false);
+      expect(client.getConnectionState()).toBe('reconnecting');
+
+      await advance(TOKEN_ACQUISITION_TIMEOUT_MS - 1);
+      expect(request.signal?.aborted).toBe(false);
+      await advance(1);
+
+      // The deadline cancelled the request and the attempt failed like any other recovery failure
+      expect(request.signal?.aborted).toBe(true);
+      expect(request.signal?.reason).toBeInstanceOf(TimeoutError);
+      expect(errorHandler).toHaveBeenCalledWith(expect.any(TimeoutError));
+      expect(mockLogger.error).toHaveBeenCalledWith(
+        'MQTT recovery failed',
+        expect.any(TimeoutError),
+        expect.objectContaining({ trigger: 'renewal', retryInMs: 30000 })
+      );
+      expect(client.getConnectionState()).toBe('reconnecting');
+      expect(jest.getTimerCount()).toBe(1); // the backoff retry, nothing else
+      expect(ownerDisconnect).not.toHaveBeenCalled();
+
+      // ...and the retry really happens
+      await advance(29999);
+      expect(connectCalls()).toBe(1);
+      await advance(1);
+      expect(connectCalls()).toBe(2);
+      expect(client.getConnectionState()).toBe('connected');
+    });
+
+    it('should_rejectConnect_when_tokenRequestNeverSettles', async () => {
+      const request = stallNextTokenRequest();
+      const states = collectStates();
+
+      const outcome = observe(client.connect());
+      await advance(TOKEN_ACQUISITION_TIMEOUT_MS - 1);
+      expect(outcome.state).toBe('pending');
+      await advance(1);
+
+      expect(outcome.state).toBe('rejected');
+      expect(outcome.error).toBeInstanceOf(TimeoutError);
+      expect((outcome.error as TimeoutError).message).toBe('OAuth token request timed out');
+      expect((outcome.error as TimeoutError).timeoutMs).toBe(TOKEN_ACQUISITION_TIMEOUT_MS);
+      expect(request.signal?.aborted).toBe(true);
+      expect(connectCalls()).toBe(0);
+      expect(states).toEqual(['connecting', 'error']);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('should_rejectWithTimeout_when_authProviderIgnoresTheSignal', async () => {
+      mockAuthProvider.getToken.mockImplementationOnce(
+        () => new Promise<AuthToken>(() => undefined)
+      );
+
+      const outcome = observe(client.connect());
+      await advance(TOKEN_ACQUISITION_TIMEOUT_MS);
+
+      expect(outcome.state).toBe('rejected');
+      expect(outcome.error).toBeInstanceOf(TimeoutError);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('should_ignoreLateToken_when_requestAlreadyTimedOut', async () => {
+      let release: (token: AuthToken) => void = () => undefined;
+      mockAuthProvider.getToken.mockImplementationOnce(
+        () =>
+          new Promise<AuthToken>((resolve) => {
+            release = resolve;
+          })
+      );
+      const outcome = observe(client.connect());
+      await advance(TOKEN_ACQUISITION_TIMEOUT_MS);
+      expect(outcome.state).toBe('rejected');
+
+      release(makeToken(3600)); // arrives after the deadline
+      await advance(2 * 60 * 60 * 1000);
+
+      expect(connectCalls()).toBe(0);
+      expect(client.getConnectionState()).toBe('error');
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('should_notLeaveDeadlineTimerRunning_when_tokenArrives', async () => {
+      await client.connect();
+
+      // Only the renewal timer, the token deadline is gone
+      expect(jest.getTimerCount()).toBe(1);
+    });
+
+    it('should_notLeaveDeadlineTimerRunning_when_tokenRequestFails', async () => {
+      mockAuthProvider.getToken.mockRejectedValueOnce(new Error('token endpoint down'));
+
+      await expect(client.connect()).rejects.toThrow('token endpoint down');
+
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('should_abortTokenRequestAndRejectConnect_when_ownerDisconnectsWhileItIsPending', async () => {
+      const request = stallNextTokenRequest();
+      const outcome = observe(client.connect());
+      await flush();
+      expect(request.signal?.aborted).toBe(false);
+
+      await client.disconnect();
+      await flush();
+
+      expect(request.signal?.aborted).toBe(true);
+      expect(outcome.state).toBe('rejected');
+      expect(client.getConnectionState()).toBe('disconnected');
+      expect(connectCalls()).toBe(0);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('should_abortTokenRequestWithoutRetry_when_ownerDisconnectsDuringRenewal', async () => {
+      await connectAndSubscribe();
+      const request = stallNextTokenRequest();
+      await advance((3600 - 45) * 1000);
+      expect(request.signal?.aborted).toBe(false);
+
+      await client.disconnect();
+      await flush();
+
+      expect(request.signal?.aborted).toBe(true);
+      expect(client.getConnectionState()).toBe('disconnected');
+      expect(jest.getTimerCount()).toBe(0);
+      await advance(2 * 60 * 60 * 1000);
+      expect(connectCalls()).toBe(1);
+    });
+
+    it('should_notLogAnError_when_ownerDisconnectCancelsPendingTokenRequestDuringRenewal', async () => {
+      await connectAndSubscribe();
+      stallNextTokenRequest();
+      await advance((3600 - 45) * 1000);
+      mockLogger.error.mockClear();
+
+      await client.disconnect();
+      await flush();
+
+      // The owner stopping the client is not a failure
+      expect(mockLogger.error).not.toHaveBeenCalled();
+    });
+
+    it('should_notLogCredentialsFailure_when_ownerDisconnectCancelsPendingTokenRequestDuringConnect', async () => {
+      stallNextTokenRequest();
+      const outcome = observe(client.connect());
+      await flush();
+
+      await client.disconnect();
+      await flush();
+
+      expect(outcome.state).toBe('rejected');
+      expect(mockLogger.error).not.toHaveBeenCalledWith(
+        'Failed to get MQTT credentials',
+        expect.anything()
+      );
+    });
+
+    it('should_stillLogCredentialsFailure_when_tokenRequestFails', async () => {
+      mockAuthProvider.getToken.mockRejectedValueOnce(new Error('token endpoint down'));
+
+      await expect(client.connect()).rejects.toThrow('token endpoint down');
+
+      expect(mockLogger.error).toHaveBeenCalledWith(
+        'Failed to get MQTT credentials',
+        expect.objectContaining({ message: 'token endpoint down' })
+      );
+    });
+
+    it('should_stillLogCredentialsFailure_when_tokenRequestTimesOut', async () => {
+      stallNextTokenRequest();
+      const outcome = observe(client.connect());
+
+      await advance(TOKEN_ACQUISITION_TIMEOUT_MS);
+
+      expect(outcome.state).toBe('rejected');
+      expect(mockLogger.error).toHaveBeenCalledWith(
+        'Failed to get MQTT credentials',
+        expect.any(TimeoutError)
+      );
+    });
+
+    it('should_abortRecoveryTokenRequest_when_ownerConnectsWhileRecoveryWaitsForItsToken', async () => {
+      await connectAndSubscribe();
+      const request = stallNextTokenRequest();
+      emitAuthError(created[0]);
+      await flush(); // recovery tore down the old client and waits for its token
+      expect(request.signal).toBeDefined();
+      expect(request.signal?.aborted).toBe(false);
+
+      // connect() replaces whatever is left over, which includes the recovery's token request
+      const connecting = observe(client.connect());
+      await flush();
+
+      expect(request.signal?.aborted).toBe(true);
+      expect(connecting.state).toBe('fulfilled');
+      expect(mockLogger.error).not.toHaveBeenCalledWith(
+        'Failed to get MQTT credentials',
+        expect.anything()
+      );
+    });
+  });
+
+  describe('subscription deadline', () => {
+    it('should_rejectSubscribe_when_brokerNeverAcknowledges', async () => {
+      await client.connect();
+      silentSubscribes = 1;
+
+      const outcome = observe(client.subscribe('TEST_VIN_123'));
+      await advance(SUBSCRIBE_TIMEOUT_MS - 1);
+      expect(outcome.state).toBe('pending');
+      await advance(1);
+
+      expect(outcome.state).toBe('rejected');
+      expect(outcome.error).toBeInstanceOf(TimeoutError);
+      expect((outcome.error as TimeoutError).message).toBe('MQTT subscription not acknowledged');
+      expect((outcome.error as TimeoutError).timeoutMs).toBe(SUBSCRIBE_TIMEOUT_MS);
+      expect(client.getActiveSubscriptions()).toEqual([]);
+      expect(jest.getTimerCount()).toBe(1); // just the renewal timer, the deadline is gone
+    });
+
+    it('should_notLeaveDeadlineTimerRunning_when_subackArrives', async () => {
+      await connectAndSubscribe();
+
+      expect(jest.getTimerCount()).toBe(1); // just the renewal timer
+    });
+
+    it('should_notLeaveDeadlineTimerRunning_when_brokerRejectsSubscription', async () => {
+      await client.connect();
+      failNextSubscribes = 1;
+
+      await expect(client.subscribe('TEST_VIN_123')).rejects.toThrow('SUBACK failure');
+
+      expect(jest.getTimerCount()).toBe(1); // just the renewal timer
+    });
+
+    it('should_ignoreLateSuback_when_subscriptionAlreadyTimedOut', async () => {
+      await client.connect();
+      silentSubscribes = 1;
+      const outcome = observe(client.subscribe('TEST_VIN_123'));
+      await advance(SUBSCRIBE_TIMEOUT_MS);
+      expect(outcome.state).toBe('rejected');
+
+      lateAcknowledgements[0](null); // the broker finally answers
+
+      // The caller was told it failed, so the topic is not remembered as subscribed
+      expect(client.getActiveSubscriptions()).toEqual([]);
+    });
+
+    it('should_scheduleRetry_when_subackNeverArrivesDuringRecovery', async () => {
+      await connectAndSubscribe();
+      const errorHandler = jest.fn();
+      client.onError(errorHandler);
+      const ownerDisconnect = jest.spyOn(client, 'disconnect');
+      silentSubscribes = 1;
+
+      emitAuthError(created[0]);
+      await flush();
+      expect(connectCalls()).toBe(2); // reconnected fine, now waiting for SUBACK
+      expect(client.getConnectionState()).toBe('connected');
+
+      await advance(SUBSCRIBE_TIMEOUT_MS - 1);
+      expect(created[1].end).not.toHaveBeenCalled();
+      await advance(1);
+
+      // The timeout reached the recovery catch: client ended, next attempt scheduled
+      expect(errorHandler).toHaveBeenCalledWith(expect.any(TimeoutError));
+      expect(mockLogger.error).toHaveBeenCalledWith(
+        'MQTT recovery failed',
+        expect.any(TimeoutError),
+        expect.objectContaining({ trigger: 'auth-error', retryInMs: 30000 })
+      );
+      expect(created[1].end.mock.calls[0][0]).toBe(true);
+      expect(client.isConnected()).toBe(false);
+      expect(client.getConnectionState()).toBe('reconnecting');
+      expect(jest.getTimerCount()).toBe(1); // the backoff retry, nothing else
+      expect(ownerDisconnect).not.toHaveBeenCalled();
+
+      await advance(29999);
+      expect(connectCalls()).toBe(2);
+      await advance(1);
+      expect(connectCalls()).toBe(3);
+      expect(created[2].subscribe).toHaveBeenCalledWith(TOPIC, { qos: 1 }, expect.any(Function));
+      expect(client.getConnectionState()).toBe('connected');
+    });
+
+    it('should_scheduleRetry_when_subackNeverArrivesDuringRenewal', async () => {
+      await connectAndSubscribe();
+      silentSubscribes = 1;
+
+      await advance((3600 - 45) * 1000);
+      expect(connectCalls()).toBe(2);
+      await advance(SUBSCRIBE_TIMEOUT_MS);
+
+      expect(client.getConnectionState()).toBe('reconnecting');
+      expect(jest.getTimerCount()).toBe(1); // the backoff retry, nothing else
+      await advance(30000);
+      expect(connectCalls()).toBe(3);
+      expect(client.getConnectionState()).toBe('connected');
+    });
+
+    it('should_rejectPendingSubscribe_when_clientTornDown', async () => {
+      await client.connect();
+      silentSubscribes = 2;
+      const first = observe(client.subscribe('VIN_A'));
+      const second = observe(client.subscribe('VIN_B'));
+      await flush();
+      expect(first.state).toBe('pending');
+      expect(second.state).toBe('pending');
+
+      await client.disconnect();
+      await flush(); // no time passes: the subscribes reject promptly, not at their deadline
+
+      expect(first.state).toBe('rejected');
+      expect(second.state).toBe('rejected');
+      expect(first.error).not.toBeInstanceOf(TimeoutError);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('should_rejectPendingSubscribe_when_renewalTearsTheClientDown', async () => {
+      await client.connect();
+      await advance((3600 - 45) * 1000 - 1000);
+      silentSubscribes = 1;
+      const outcome = observe(client.subscribe('TEST_VIN_123'));
+      await flush();
+      expect(outcome.state).toBe('pending');
+
+      await advance(1000); // renewal fires and replaces the client
+
+      expect(outcome.state).toBe('rejected');
+      expect(outcome.error).not.toBeInstanceOf(TimeoutError);
+      expect(connectCalls()).toBe(2);
+    });
+
+    it('should_abandonRecoveryWithoutRetry_when_ownerDisconnectsWhileSubackIsPending', async () => {
+      await connectAndSubscribe();
+      silentSubscribes = 1;
+      emitAuthError(created[0]);
+      await flush();
+      expect(connectCalls()).toBe(2);
+
+      await client.disconnect();
+      await flush();
+
+      expect(client.getConnectionState()).toBe('disconnected');
+      expect(jest.getTimerCount()).toBe(0);
+      await advance(2 * 60 * 60 * 1000);
+      expect(connectCalls()).toBe(2);
+    });
+
+    it('should_rejectPendingSubscribe_when_clientIsDiscardedAfterFailedConnect', async () => {
+      behaviours.push('hang');
+      const connecting = observe(client.connect());
+      await advance(5000);
+      // mqtt.js reports the socket as connected before it emits 'connect' to the app
+      created[0].connected = true;
+      silentSubscribes = 1;
+      const subscribing = observe(client.subscribe('TEST_VIN_123'));
+      await flush();
+      expect(subscribing.state).toBe('pending');
+
+      await advance(DEFAULT_CONNECT_TIMEOUT - 5000); // connect times out, the client is discarded
+
+      expect(connecting.state).toBe('rejected');
+      expect(subscribing.state).toBe('rejected'); // promptly, not at its own deadline 5 s later
+      expect((subscribing.error as Error).message).toContain('closed before the subscription');
+      expect(jest.getTimerCount()).toBe(0);
     });
   });
 });

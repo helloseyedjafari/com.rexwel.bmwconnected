@@ -44,6 +44,26 @@ export const DEFAULT_RECONNECT_PERIOD = 1000;
 export const DEFAULT_CONNECT_TIMEOUT = 30000;
 
 /**
+ * Maximum time to wait for the OAuth token behind the MQTT credentials (milliseconds)
+ *
+ * Every (re)connect first asks the auth provider for a token, which may mean a refresh request
+ * to BMW's token endpoint. That request has to end in a result or an error, otherwise a renewal
+ * that already tore down the working connection would wait for it forever and never schedule a
+ * retry. Past this deadline the request is cancelled and the attempt fails with a TimeoutError.
+ */
+export const TOKEN_ACQUISITION_TIMEOUT_MS = 30000;
+
+/**
+ * Maximum time to wait for the broker to acknowledge a subscription (milliseconds)
+ *
+ * mqtt.js only calls the subscribe callback when the broker answers with SUBACK. A broker that
+ * accepts the connection but never answers would otherwise leave the client looking connected
+ * while no vehicle data arrives, and a recovery stuck waiting for it would never schedule the
+ * next attempt. Past this deadline the subscription fails with a TimeoutError.
+ */
+export const SUBSCRIBE_TIMEOUT_MS = 30000;
+
+/**
  * Default Quality of Service level
  * 0 = At most once, 1 = At least once, 2 = Exactly once
  */

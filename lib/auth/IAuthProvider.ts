@@ -49,10 +49,14 @@ export interface IAuthProvider {
   /**
    * Get the full AuthToken object, refreshing if necessary
    *
+   * @param options - Optional request options
+   * @param options.signal - Cancels the request, including a token refresh already in flight.
+   *                         The promise then rejects; an Error the signal was aborted with
+   *                         (e.g. a TimeoutError for the caller's deadline) is passed on as it is.
    * @returns Promise resolving to complete auth token object
    * @throws {AuthenticationError} If no valid token is available
    */
-  getToken(): Promise<AuthToken>;
+  getToken(options?: { signal?: AbortSignal }): Promise<AuthToken>;
 
   /**
    * Check if access token is expired
