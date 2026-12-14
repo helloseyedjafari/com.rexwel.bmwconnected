@@ -383,12 +383,21 @@ export class DeviceCodeAuthProvider implements IAuthProvider {
    * Refresh expired access token using refresh token
    *
    * @param refreshToken - Refresh token from previous authentication
+   * @param options - Optional request options
+   * @param options.signal - Cancels the refresh request while it is in flight. The promise then
+   *                         rejects with the Error the signal was aborted with (e.g. a
+   *                         TimeoutError for the caller's deadline), or with a NetworkError when
+   *                         it was aborted without one. Nothing is retried or stored.
    * @returns New access token and possibly a new refresh token
    * @throws {AuthenticationError} If refresh fails
-   * @throws {NetworkError} If network request fails
+   * @throws {NetworkError} If network request fails, or the request was aborted without a reason
    */
-  async refreshTokens(refreshToken: string): Promise<AuthToken> {
+  async refreshTokens(
+    refreshToken: string,
+    options?: { signal?: AbortSignal }
+  ): Promise<AuthToken> {
     this.logger?.info('Refreshing tokens');
+    const signal = options?.signal;
 
     try {
       const response = await fetch(this.tokenUrl, {
@@ -401,6 +410,7 @@ export class DeviceCodeAuthProvider implements IAuthProvider {
           refresh_token: refreshToken,
           client_id: this.clientId,
         }),
+        signal,
       });
 
       if (!response.ok) {
@@ -442,6 +452,12 @@ export class DeviceCodeAuthProvider implements IAuthProvider {
         throw error;
       }
 
+      // Cancelled by the caller: report why (e.g. its deadline) instead of a network failure
+      if (signal?.aborted && this.isAbortError(error, signal)) {
+        this.logger?.debug('Token refresh aborted by caller');
+        throw this.abortReason(signal);
+      }
+
       this.logger?.error('Network error refreshing tokens', error as Error);
       throw new NetworkError('Failed to refresh tokens', error as Error);
     }
@@ -481,10 +497,22 @@ export class DeviceCodeAuthProvider implements IAuthProvider {
    *
    * Returns the complete token object including gcid and idToken needed for MQTT.
    *
+   * @param options - Optional request options
+   * @param options.signal - Cancels the request, including a token refresh already in flight, or
+   *                         before it starts when the signal is already aborted. The promise then
+   *                         rejects with the Error the signal was aborted with (e.g. a
+   *                         TimeoutError for the caller's deadline), or with a NetworkError when
+   *                         it was aborted without one.
    * @returns Complete AuthToken object
    * @throws {AuthenticationError} If no tokens are available or refresh fails
+   * @throws {NetworkError} If the refresh request fails, or it was aborted without a reason
    */
-  async getToken(): Promise<AuthToken> {
+  async getToken(options?: { signal?: AbortSignal }): Promise<AuthToken> {
+    // A request that was cancelled before it started must not refresh anything
+    if (options?.signal?.aborted) {
+      throw this.abortReason(options.signal);
+    }
+
     // Try to load tokens from store if not in memory
     this.currentTokens ??= await this.tokenStore.retrieveToken(this.clientId);
 
@@ -498,7 +526,7 @@ export class DeviceCodeAuthProvider implements IAuthProvider {
 
     if (now + 60 >= expiresAt) {
       this.logger?.info('Access token expired, refreshing');
-      this.currentTokens = await this.refreshTokens(this.currentTokens.refreshToken);
+      this.currentTokens = await this.refreshTokens(this.currentTokens.refreshToken, options);
     }
 
     return this.currentTokens;
@@ -550,6 +578,38 @@ export class DeviceCodeAuthProvider implements IAuthProvider {
     this.logger?.info('Tokens deleted from store', {
       clientId: this.clientId,
     });
+  }
+
+  /**
+   * Check whether an error is the given signal's abort surfacing from fetch
+   *
+   * fetch rejects with the signal's reason when one was given, otherwise with an AbortError.
+   *
+   * @param error - Error caught from a request
+   * @param signal - Signal that was passed to the request
+   * @returns True if the error was caused by aborting the signal
+   * @private
+   */
+  private isAbortError(error: unknown, signal: AbortSignal): boolean {
+    return error === signal.reason || (error instanceof Error && error.name === 'AbortError');
+  }
+
+  /**
+   * Get the Error to reject with after the caller aborted a request
+   *
+   * abort() without a reason leaves a generic DOMException named AbortError; any other Error was
+   * chosen by the caller (e.g. a TimeoutError for its deadline) and is passed on as it is.
+   *
+   * @param signal - Aborted signal
+   * @returns The caller's abort reason, or a NetworkError when there is none
+   * @private
+   */
+  private abortReason(signal: AbortSignal): Error {
+    const reason: unknown = signal.reason;
+    if (reason instanceof Error && reason.name !== 'AbortError') {
+      return reason;
+    }
+    return new NetworkError('Token refresh was aborted');
   }
 
   /**
