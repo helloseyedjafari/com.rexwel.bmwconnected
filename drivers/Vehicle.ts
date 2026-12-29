@@ -718,7 +718,7 @@ export class Vehicle extends Device {
    */
   private async triggerStreamStateChanged(state: StreamState): Promise<void> {
     try {
-      const card = this.homey.flow.getDeviceTriggerCard(Flows.STREAM_STATE_CHANGED);
+      const card = this.getTriggerCard(Flows.STREAM_STATE_CHANGED);
       await card.trigger(this, { state: STREAM_STATE_TITLES[state] }, {});
     } catch (error) {
       this.logger?.error(
@@ -1230,6 +1230,30 @@ export class Vehicle extends Device {
   }
 
   /**
+   * Get a device trigger card whose `trigger` does not wait for the Flows: Homey resolves it only
+   * when they finish, delay cards included, which would hold up the stream, polling and device
+   * start. A failure is logged.
+   *
+   * @param cardId - The Flow card ID
+   */
+  private getTriggerCard(cardId: string): {
+    trigger: (device: Device, tokens?: object, state?: object) => Promise<void>;
+  } {
+    const card = this.homey.flow.getDeviceTriggerCard(cardId);
+    return {
+      trigger: (device: Device, tokens: object = {}, state: object = {}) => {
+        void Promise.resolve(card.trigger(device, tokens, state)).catch((error: unknown) => {
+          this.logger?.error(
+            `Failed to fire the ${cardId} trigger for vehicle ${this.deviceData.id}`,
+            error instanceof Error ? error : undefined
+          );
+        });
+        return Promise.resolve();
+      },
+    };
+  }
+
+  /**
    * Fire the planned flow triggers, one by one. A failing trigger is logged and does not stop the
    * others or the status update.
    *
@@ -1238,7 +1262,7 @@ export class Vehicle extends Device {
   private async fireStateTriggers(planned: PlannedTrigger[]): Promise<void> {
     for (const { cardId, tokens, state } of planned) {
       try {
-        const card = this.homey.flow.getDeviceTriggerCard(cardId);
+        const card = this.getTriggerCard(cardId);
         await card.trigger(this, tokens, state ?? {});
       } catch (error) {
         this.logger?.error(
@@ -1425,7 +1449,7 @@ export class Vehicle extends Device {
   }
 
   private async triggerRefuelled(before: number, after: number): Promise<void> {
-    const refuelledFlowCard = this.homey.flow.getDeviceTriggerCard(Flows.REFUELLED);
+    const refuelledFlowCard = this.getTriggerCard(Flows.REFUELLED);
     const location = this.stateManager.getLastLocation();
     if (location && !location.address) {
       await this.resolveAddress(location);
@@ -1813,9 +1837,7 @@ export class Vehicle extends Device {
       const startMileage = this.stateManager.getLastTripCompleteMileage() ?? 0;
 
       // Trigger flow card
-      const driveSessionStartedFlowCard = this.homey.flow.getDeviceTriggerCard(
-        Flows.DRIVE_SESSION_STARTED
-      );
+      const driveSessionStartedFlowCard = this.getTriggerCard(Flows.DRIVE_SESSION_STARTED);
 
       await driveSessionStartedFlowCard.trigger(
         this,
@@ -1877,9 +1899,7 @@ export class Vehicle extends Device {
       const endMileage = currentState.currentMileage ?? startMileage;
 
       // Trigger flow card
-      const driveSessionCompletedFlowCard = this.homey.flow.getDeviceTriggerCard(
-        Flows.DRIVE_SESSION_COMPLETED
-      );
+      const driveSessionCompletedFlowCard = this.getTriggerCard(Flows.DRIVE_SESSION_COMPLETED);
 
       await driveSessionCompletedFlowCard.trigger(
         this,
@@ -2005,7 +2025,7 @@ export class Vehicle extends Device {
     }
 
     // Always trigger location changed flow
-    const locationChangedFlowCard = this.homey.flow.getDeviceTriggerCard(Flows.LOCATION_CHANGED);
+    const locationChangedFlowCard = this.getTriggerCard(Flows.LOCATION_CHANGED);
     await locationChangedFlowCard.trigger(
       this,
       {
@@ -2025,7 +2045,7 @@ export class Vehicle extends Device {
 
       if (newLocation.label) {
         this.logger?.info('Entered geofence.');
-        const geoFenceEnter = this.homey.flow.getDeviceTriggerCard(Flows.GEO_FENCE_ENTER);
+        const geoFenceEnter = this.getTriggerCard(Flows.GEO_FENCE_ENTER);
         await geoFenceEnter.trigger(
           this,
           {
@@ -2040,7 +2060,7 @@ export class Vehicle extends Device {
 
       if (oldLocation.label) {
         this.logger?.info('Exit geofence.');
-        const geoFenceExit = this.homey.flow.getDeviceTriggerCard(Flows.GEO_FENCE_EXIT);
+        const geoFenceExit = this.getTriggerCard(Flows.GEO_FENCE_EXIT);
         await geoFenceExit.trigger(
           this,
           {
